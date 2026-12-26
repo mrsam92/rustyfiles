@@ -1091,7 +1091,14 @@ fn remade_thumbnail(req: &Request) -> Option<Arc<Bgra>> {
         .then(|| crate::look::decode::own_picture_thumbnail(&req.path, req.size))
         .flatten();
     let made = direct.or_else(|| get_image(&req.path, req.size, req.kind).ok())?;
-    Some(Arc::new(fit_to(made, kept_px(req.size, req.fit))))
+    let made = Arc::new(fit_to(made, kept_px(req.size, req.fit)));
+    let kind = if matches!(req.kind, Kind::Icon) { KEPT_ICON } else { 1 };
+    if let Some((store, key)) = crate::thumb_disk::key_for(&req.path, req.size, req.fit.unwrap_or(0), kind) {
+        let identity = video_cover_cache_identity(&req.path);
+        let key = if identity.is_empty() { key } else { key.with_extra(&identity) };
+        crate::thumb_disk::put_later(store, key, made.clone());
+    }
+    Some(made)
 }
 
 /// Whether `name` is a file whose picture is its own (a program, an icon, a shortcut).
@@ -1192,8 +1199,10 @@ fn make_or_read_with_cache(
     let fit = req.fit.unwrap_or(0);
     let force_rebuild = needs_rebuild_for_gen(&req.path, req.size, fit, kind, dir_gen);
     let cover_identity = video_cover_cache_identity(&req.path);
-    let cache_entry = disk_key(&req.path, req.size, fit, kind)
-        .map(|(store, key)| (store, key.with_extra(&cover_identity)));
+    let cache_entry = disk_key(&req.path, req.size, fit, kind).map(|(store, key)| {
+        let key = if cover_identity.is_empty() { key } else { key.with_extra(&cover_identity) };
+        (store, key)
+    });
     if force_rebuild {
         let made = remade_thumbnail(req);
         if let Some(b) = &made {
