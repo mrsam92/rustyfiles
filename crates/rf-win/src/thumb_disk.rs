@@ -77,6 +77,14 @@ impl Key {
         Self { text: format!("{p}\n{size}\n{mtime_ns}\n{px}\n{fit}\n{kind}"), box_px: if fit > 0 { fit } else { px } }
     }
 
+    /// Adds the identity of an external input used to make this picture (for example a video's sidecar cover).
+    /// It is part of both the cache filename and the full text checked on a cache hit.
+    pub fn with_extra(mut self, extra: &str) -> Self {
+        self.text.push_str("\\nextra:");
+        self.text.push_str(extra);
+        self
+    }
+
     /// A picture that is small in the file itself (pixel art, a game's texture), not one made small for its tile: it is drawn
     /// enlarged, where a JPEG's smeared colours show in every pixel (issue 3539). Such a picture is kept without loss, a few KB.
     fn came_small(&self, w: u32, h: u32) -> bool {
