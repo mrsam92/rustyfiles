@@ -80,8 +80,10 @@ impl Key {
     /// Adds the identity of an external input used to make this picture (for example a video's sidecar cover).
     /// It is part of both the cache filename and the full text checked on a cache hit.
     pub fn with_extra(mut self, extra: &str) -> Self {
-        self.text.push_str("\\nextra:");
-        self.text.push_str(extra);
+        if !extra.is_empty() {
+            self.text.push_str("\nextra:");
+            self.text.push_str(extra);
+        }
         self
     }
 

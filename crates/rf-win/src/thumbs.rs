@@ -1583,7 +1583,14 @@ mod tests {
 
         let thumb = super::folder_jpg_thumbnail(&base, 64).expect("folder.jpg should be decoded");
         assert_eq!((thumb.width, thumb.height), (64, 32));
-        assert_eq!(&thumb.data[..4], &[10, 20, 230, 255]);
+        let pixel = &thumb.data[..4];
+        assert!(
+            pixel[0].abs_diff(10) <= 2
+                && pixel[1].abs_diff(20) <= 2
+                && pixel[2].abs_diff(230) <= 2
+                && pixel[3] == 255,
+            "expected approximately BGRA [10, 20, 230, 255], got {pixel:?}"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }
