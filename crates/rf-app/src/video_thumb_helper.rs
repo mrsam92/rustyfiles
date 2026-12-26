@@ -185,7 +185,7 @@ fn read_attached_file(file: &mut std::fs::File, end: u64) -> Option<(String, Vec
 }
 
 /// Finds a JPEG attachment in a Matroska Segment. Clusters are skipped by their declared size; no video payload is read.
-fn embedded_mkv_cover(path: &Path) -> Option<Vec<u8>> {
+fn embedded_mkv_covers(path: &Path) -> Option<Vec<(String, Vec<u8>)>> {
     use std::io::{Seek, SeekFrom};
     let mut file = std::fs::File::open(path).ok()?;
     let file_len = file.metadata().ok()?.len();
@@ -224,8 +224,9 @@ fn embedded_mkv_cover(path: &Path) -> Option<Vec<u8>> {
         }
         file.seek(SeekFrom::Start(end)).ok()?;
     }
-    // Prefer cover.jpg over folder.jpg, independent of attachment order.
-    covers.into_iter().min_by_key(|(name, _)| if name == "cover.jpg" { 0 } else { 1 }).map(|(_, bytes)| bytes)
+    // Try cover.jpg first, then folder.jpg; a corrupt first attachment must not hide a valid second one.
+    covers.sort_by_key(|(name, _)| if name == "cover.jpg" { 0 } else { 1 });
+    Some(covers)
 }
 
 /// Decodes a cover to straight-alpha BGRA, preserving its aspect ratio and bounding its longest side.
@@ -268,9 +269,11 @@ fn video_cover(path: &Path, size: u32) -> Option<Bgra> {
         return None;
     }
     if is_mkv {
-        if let Some(bytes) = embedded_mkv_cover(path) {
-            if let Some(pic) = decode_cover(&bytes, size) {
-                return Some(pic);
+        if let Some(covers) = embedded_mkv_covers(path) {
+            for (_, bytes) in covers {
+                if let Some(pic) = decode_cover(&bytes, size) {
+                    return Some(pic);
+                }
             }
         }
     }
@@ -501,7 +504,9 @@ mod tests {
         bytes.extend(segment);
         let path = std::env::temp_dir().join(format!("rf-mkv-cover-{}.mkv", std::process::id()));
         std::fs::write(&path, bytes).unwrap();
-        assert_eq!(embedded_mkv_cover(&path).as_deref(), Some(&b"cover"[..]));
+        let covers = embedded_mkv_covers(&path).unwrap();
+                assert_eq!(covers.first().map(|(name, _)| name.as_str()), Some("cover.jpg"));
+                assert_eq!(covers.first().map(|(_, bytes)| bytes.as_slice()), Some(&b"cover"[..]));
         let _ = std::fs::remove_file(path);
     }
 
@@ -517,7 +522,7 @@ mod tests {
         bytes.extend(segment);
         let path = std::env::temp_dir().join(format!("rf-mkv-no-cover-{}.mkv", std::process::id()));
         std::fs::write(&path, bytes).unwrap();
-        assert!(embedded_mkv_cover(&path).is_none());
+        assert!(embedded_mkv_covers(&path).unwrap().is_empty());
         let _ = std::fs::remove_file(path);
     }
 
