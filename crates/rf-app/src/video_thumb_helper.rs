@@ -214,9 +214,11 @@ fn embedded_mkv_covers(path: &Path) -> Option<Vec<(String, Vec<u8>)>> {
                 let child_start = file.stream_position().ok()?;
                 let child_end = child_start.checked_add(child_size)?;
                 if child_end > end { return None; }
-                if child_id == EBML_ATTACHED_FILE {
-                    if let Some(cover) = read_attached_file(&mut file, child_end) {
-                        covers.push(cover);
+                if child_id == EBML_ATTACHED_FILE && covers.len() < 2 {
+                    if let Some((name, bytes)) = read_attached_file(&mut file, child_end) {
+                        if !covers.iter().any(|(known, _)| known == &name) {
+                            covers.push((name, bytes));
+                        }
                     }
                 }
                 file.seek(SeekFrom::Start(child_end)).ok()?;
