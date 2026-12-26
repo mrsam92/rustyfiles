@@ -110,10 +110,166 @@ fn allowed(path: &Path) -> bool {
         && std::fs::metadata(path).is_ok_and(|m| m.is_file() || for_shell)
 }
 
+/// Matroska element IDs used to read attached cover images without decoding the video.
+const EBML_SEGMENT: u32 = 0x1853_8067;
+const EBML_ATTACHMENTS: u32 = 0x1941_A469;
+const EBML_ATTACHED_FILE: u32 = 0x61A7;
+const EBML_FILE_NAME: u32 = 0x466E;
+const EBML_FILE_MIME: u32 = 0x4660;
+const EBML_FILE_DATA: u32 = 0x465C;
+const MAX_COVER_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Reads an EBML variable-length integer. IDs retain their marker; sizes have it stripped.
+fn ebml_vint(file: &mut std::fs::File, keep_marker: bool) -> Option<(u64, usize)> {
+    use std::io::Read;
+    let mut first = [0u8; 1];
+    file.read_exact(&mut first).ok()?;
+    if first[0] == 0 { return None; }
+    let len = first[0].leading_zeros() as usize + 1;
+    if len > 8 { return None; }
+    let mut value = if keep_marker { first[0] as u64 } else { (first[0] & (0xff >> len)) as u64 };
+    for _ in 1..len {
+        let mut b = [0u8; 1];
+        file.read_exact(&mut b).ok()?;
+        value = (value << 8) | u64::from(b[0]);
+    }
+    Some((value, len))
+}
+
+/// Reads one EBML element header at the current file position.
+fn ebml_header(file: &mut std::fs::File) -> Option<(u32, Option<u64>, u64)> {
+    let (id, id_len) = ebml_vint(file, true)?;
+    let (size, size_len) = ebml_vint(file, false)?;
+    // All-one size payload means unknown length.
+    let bits = 7 * size_len;
+    let unknown = bits < 64 && size == ((1u64 << bits) - 1);
+    Some((id as u32, (!unknown).then_some(size), (id_len + size_len) as u64))
+}
+
+/// Reads an attachment entry, accepting only named JPEG covers with bounded payloads.
+fn read_attached_file(file: &mut std::fs::File, end: u64) -> Option<(String, Vec<u8>)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut name = String::new();
+    let mut mime = String::new();
+    let mut data = None;
+    while file.stream_position().ok()? < end {
+        let (id, size, _) = ebml_header(file)?;
+        let size = size?;
+        let start = file.stream_position().ok()?;
+        let next = start.checked_add(size)?;
+        if next > end { return None; }
+        match id {
+            EBML_FILE_NAME if size <= 1024 => {
+                let mut bytes = vec![0; size as usize];
+                file.read_exact(&mut bytes).ok()?;
+                name = String::from_utf8_lossy(&bytes).trim_end_matches('\0').to_string();
+            }
+            EBML_FILE_MIME if size <= 256 => {
+                let mut bytes = vec![0; size as usize];
+                file.read_exact(&mut bytes).ok()?;
+                mime = String::from_utf8_lossy(&bytes).trim_end_matches('\0').to_ascii_lowercase();
+            }
+            EBML_FILE_DATA if size > 0 && size <= MAX_COVER_BYTES => {
+                let mut bytes = vec![0; size as usize];
+                file.read_exact(&mut bytes).ok()?;
+                data = Some(bytes);
+            }
+            _ => { file.seek(SeekFrom::Start(next)).ok()?; }
+        }
+    }
+    let leaf = std::path::Path::new(&name).file_name()?.to_string_lossy().to_ascii_lowercase();
+    if !matches!(leaf.as_str(), "cover.jpg" | "folder.jpg") { return None; }
+    let bytes = data?;
+    if !matches!(mime.as_str(), "image/jpeg" | "image/jpg" | "image/pjpeg") { return None; }
+    Some((leaf, bytes))
+}
+
+/// Finds a JPEG attachment in a Matroska Segment. Clusters are skipped by their declared size; no video payload is read.
+fn embedded_mkv_cover(path: &Path) -> Option<Vec<u8>> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    // EBML header, then Segment. Refuse malformed or implausibly large metadata scans.
+    let (ebml_id, ebml_size, _) = ebml_header(&mut file)?;
+    if ebml_id != 0x1A45_DFA3 { return None; }
+    file.seek(SeekFrom::Current(ebml_size? as i64)).ok()?;
+    let (segment_id, segment_size, _) = ebml_header(&mut file)?;
+    if segment_id != EBML_SEGMENT { return None; }
+    let segment_start = file.stream_position().ok()?;
+    let segment_end = segment_start.saturating_add(segment_size.unwrap_or(file_len.saturating_sub(segment_start))).min(file_len);
+    let mut covers: Vec<(String, Vec<u8>)> = Vec::new();
+    while file.stream_position().ok()? < segment_end {
+        let (id, size, _) = ebml_header(&mut file)?;
+        let size = size?;
+        let start = file.stream_position().ok()?;
+        let end = start.checked_add(size)?;
+        if end > segment_end { return None; }
+        if id == EBML_ATTACHMENTS {
+            while file.stream_position().ok()? < end {
+                let (child_id, child_size, _) = ebml_header(&mut file)?;
+                let child_size = child_size?;
+                let child_start = file.stream_position().ok()?;
+                let child_end = child_start.checked_add(child_size)?;
+                if child_end > end { return None; }
+                if child_id == EBML_ATTACHED_FILE {
+                    if let Some(cover) = read_attached_file(&mut file, child_end) {
+                        covers.push(cover);
+                    }
+                }
+                file.seek(SeekFrom::Start(child_end)).ok()?;
+            }
+        }
+        file.seek(SeekFrom::Start(end)).ok()?;
+    }
+    // Prefer cover.jpg over folder.jpg, independent of attachment order.
+    covers.into_iter().min_by_key(|(name, _)| if name == "cover.jpg" { 0 } else { 1 }).map(|(_, bytes)| bytes)
+}
+
+/// Decodes a cover to straight-alpha BGRA, preserving its aspect ratio and bounding its longest side.
+fn decode_cover(bytes: &[u8], size: u32) -> Option<Bgra> {
+    let image = image::load_from_memory(bytes).ok()?;
+    let image = image.thumbnail(size.clamp(16, 1024), size.clamp(16, 1024)).to_rgba8();
+    let (width, height) = image.dimensions();
+    if width == 0 || height == 0 || width > crate::video_thumb::MAX_SIDE || height > crate::video_thumb::MAX_SIDE {
+        return None;
+    }
+    let mut data = image.into_raw();
+    for pixel in data.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    Some(Bgra { width, height, data })
+}
+
+/// A sibling folder.jpg is the sidecar cover for MP4 and the fallback cover for MKV.
+fn sibling_folder_cover(path: &Path, size: u32) -> Option<Bgra> {
+    let cover = path.parent()?.join("folder.jpg");
+    let meta = std::fs::metadata(&cover).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_COVER_BYTES { return None; }
+    let bytes = std::fs::read(cover).ok()?;
+    decode_cover(&bytes, size)
+}
+
+/// Cover selection is separate from frame decoding: invalid or unsupported images simply fall through.
+fn video_cover(path: &Path, size: u32) -> Option<Bgra> {
+    let is_mkv = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mkv"));
+    if is_mkv {
+        if let Some(bytes) = embedded_mkv_cover(path) {
+            if let Some(pic) = decode_cover(&bytes, size) {
+                return Some(pic);
+            }
+        }
+    }
+    sibling_folder_cover(path, size)
+}
+
 /// Opens the file, decodes its first picture and makes the thumbnail on the GPU. A video that starts black (a fade, a film's or an
 /// episode's titles) gives a picture from further in: left to Windows, a folder of episodes showed the streaming service's intro on
 /// every one, or only the player's icon where Windows has no decoder for the codec.
 fn make(converters: &mut HashMap<usize, Converter>, path: &Path, size: u32) -> Option<Bgra> {
+    // Covers are cheap metadata/picture reads; use them before starting the video decoder.
+    if let Some(cover) = video_cover(path, size) {
+        return Some(cover);
+    }
     // (counted from here: opening a long film and its first picture take from the same 5 s)
     let until = Instant::now() + FURTHER_LIMIT;
     // (only the start of a Matroska file is indexed: its whole table of a long film took over 5 s, issue 2116)
