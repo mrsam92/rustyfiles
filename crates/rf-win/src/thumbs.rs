@@ -441,6 +441,13 @@ pub fn get_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<Bgra> {
             return Ok(b);
         }
     }
+    // The familiar Explorer convention: a folder's own folder.jpg is its thumbnail. Keep custom desktop.ini icons
+    // above it, and leave plain-icon requests (tree, bookmarks, compact views) untouched.
+    if matches!(kind, Kind::Thumbnail) && path.is_dir()
+        && let Some(b) = folder_jpg_thumbnail(path, size)
+    {
+        return Ok(b);
+    }
     // A picture type whose thumbnail provider is a DLL from outside Windows is decoded here first, so that DLL is not loaded into this
     // process for a picture we can read ourselves (issue 3004: a NAS manager's provider crashed the program while a big folder of
     // JPEGs was scrolled). A file our decoders cannot read still goes to the shell, as before.
@@ -690,6 +697,36 @@ fn is_common_picture(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
         ["jpg", "jpeg", "jfif", "png", "bmp", "gif", "webp", "tif", "tiff"].iter().any(|x| e.eq_ignore_ascii_case(x))
     })
+}
+
+/// Reads the conventional folder.jpg cover from a directory, as File Explorer does for folder thumbnails.
+/// The caller uses this only for thumbnail requests: plain folder icons and customised desktop.ini icons keep their precedence.
+fn folder_jpg_thumbnail(path: &Path, size: u32) -> Option<Bgra> {
+    let cover = path.join("folder.jpg");
+    let metadata = std::fs::metadata(&cover).ok()?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > 32 * 1024 * 1024 {
+        return None;
+    }
+    let bytes = std::fs::read(cover).ok()?;
+    // Bound dimensions before decoding pixel data; malformed and oversized covers simply fall back to the normal folder preview.
+    let (width, height) = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format().ok()?.into_dimensions().ok()?;
+    if width == 0 || height == 0 || width > 16_384 || height > 16_384
+        || u64::from(width) * u64::from(height) > 64 * 1024 * 1024
+    {
+        return None;
+    }
+    let image = image::load_from_memory(&bytes).ok()?;
+    let image = image.thumbnail(size.clamp(16, 1024), size.clamp(16, 1024)).to_rgba8();
+    let (width, height) = image.dimensions();
+    if width == 0 || height == 0 || width > 4096 || height > 4096 {
+        return None;
+    }
+    let mut data = image.into_raw();
+    for pixel in data.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    Some(Bgra { width, height, data })
 }
 
 /// The sizes icons come in (Windows' image lists and the usual .ico sizes): an icon asked at another size is asked at the next one up.
