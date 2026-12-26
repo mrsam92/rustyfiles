@@ -1572,6 +1572,34 @@ impl ThumbPool {
 
 #[cfg(test)]
 mod tests {
+    /// A directory's folder.jpg is decoded as its thumbnail, at the requested size and in BGRA channel order.
+    #[test]
+    fn folder_jpg_is_used_as_a_folder_thumbnail() {
+        let base = std::env::temp_dir().join(format!("rf-folder-jpg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let cover = image::RgbImage::from_pixel(96, 48, image::Rgb([230, 20, 10]));
+        cover.save(base.join("folder.jpg")).unwrap();
+
+        let thumb = super::folder_jpg_thumbnail(&base, 64).expect("folder.jpg should be decoded");
+        assert_eq!((thumb.width, thumb.height), (64, 32));
+        assert_eq!(&thumb.data[..4], &[10, 20, 230, 255]);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A missing or invalid folder.jpg must leave the ordinary shell folder preview available.
+    #[test]
+    fn invalid_folder_jpg_is_ignored() {
+        let base = std::env::temp_dir().join(format!("rf-folder-jpg-invalid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        assert!(super::folder_jpg_thumbnail(&base, 64).is_none());
+        std::fs::write(base.join("folder.jpg"), b"not an image").unwrap();
+        assert!(super::folder_jpg_thumbnail(&base, 64).is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// A size that wraps in 32 bits is refused, not read into a buffer of what is left of it.
     #[test]
     fn a_picture_too_big_for_its_size_to_be_counted_is_refused() {
