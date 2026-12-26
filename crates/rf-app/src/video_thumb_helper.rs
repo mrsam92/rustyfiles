@@ -146,7 +146,7 @@ fn ebml_header(file: &mut std::fs::File) -> Option<(u32, Option<u64>, u64)> {
     Some((id as u32, (!unknown).then_some(size), (id_len + size_len) as u64))
 }
 
-/// Reads an attachment entry, accepting only named JPEG covers with bounded payloads.
+/// Reads an attachment entry with bounded payloads. Image validity is checked by the decoder.
 fn read_attached_file(file: &mut std::fs::File, end: u64) -> Option<(String, Vec<u8>)> {
     use std::io::{Read, Seek, SeekFrom};
     let mut name = String::new();
@@ -177,11 +177,14 @@ fn read_attached_file(file: &mut std::fs::File, end: u64) -> Option<(String, Vec
             _ => { file.seek(SeekFrom::Start(next)).ok()?; }
         }
     }
-    let leaf = std::path::Path::new(&name).file_name()?.to_string_lossy().to_ascii_lowercase();
-    if !matches!(leaf.as_str(), "cover.jpg" | "folder.jpg") { return None; }
+    let leaf = std::path::Path::new(&name).file_name()
+        .map(|v| v.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_else(|| "attachment".to_string());
     let bytes = data?;
-    if !matches!(mime.as_str(), "image/jpeg" | "image/jpg" | "image/pjpeg") { return None; }
-    Some((leaf, bytes))
+    let looks_like_image = mime.starts_with("image/")
+        || matches!(std::path::Path::new(&leaf).extension().and_then(|v| v.to_str()).unwrap_or("").to_ascii_lowercase().as_str(),
+            "jpg" | "jpeg" | "png" | "webp" | "bmp" | "gif" | "tif" | "tiff");
+    looks_like_image.then_some((leaf, bytes))
 }
 
 /// Finds a JPEG attachment in a Matroska Segment. Clusters are skipped by their declared size; no video payload is read.
@@ -214,7 +217,7 @@ fn embedded_mkv_covers(path: &Path) -> Option<Vec<(String, Vec<u8>)>> {
                 let child_start = file.stream_position().ok()?;
                 let child_end = child_start.checked_add(child_size)?;
                 if child_end > end { return None; }
-                if child_id == EBML_ATTACHED_FILE && covers.len() < 2 {
+                if child_id == EBML_ATTACHED_FILE && covers.len() < 8 {
                     if let Some((name, bytes)) = read_attached_file(&mut file, child_end) {
                         if !covers.iter().any(|(known, _)| known == &name) {
                             covers.push((name, bytes));
@@ -226,9 +229,93 @@ fn embedded_mkv_covers(path: &Path) -> Option<Vec<(String, Vec<u8>)>> {
         }
         file.seek(SeekFrom::Start(end)).ok()?;
     }
-    // Try cover.jpg first, then folder.jpg; a corrupt first attachment must not hide a valid second one.
-    covers.sort_by_key(|(name, _)| if name == "cover.jpg" { 0 } else { 1 });
+    // Prefer conventional cover names, but also accept other valid image attachments.
+    covers.sort_by_key(|(name, _)| match name.as_str() {
+        "cover.jpg" | "cover.jpeg" | "cover.png" | "cover.webp" => 0,
+        "folder.jpg" | "folder.jpeg" | "folder.png" | "folder.webp" => 1,
+        "poster.jpg" | "poster.jpeg" | "poster.png" | "poster.webp" => 2,
+        _ => 3,
+    });
     Some(covers)
+}
+
+
+const MAX_MP4_METADATA_BYTES: u64 = 64 * 1024 * 1024;
+
+fn mp4_u32(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(bytes.get(at..at.checked_add(4)?)?.try_into().ok()?))
+}
+
+/// Walks ISO BMFF metadata containers and collects image payloads from ilst/covr/data.
+fn mp4_ilst_covers(bytes: &[u8], start: usize, end: usize, depth: usize, out: &mut Vec<Vec<u8>>) {
+    if depth > 12 || end > bytes.len() || start > end { return; }
+    let mut at = start;
+    while at.checked_add(8).is_some_and(|v| v <= end) {
+        let size32 = match mp4_u32(bytes, at) { Some(v) => v, None => return };
+        let kind = match bytes.get(at + 4..at + 8) { Some(v) => v, None => return };
+        let header = if size32 == 1 { 16usize } else { 8usize };
+        let size = if size32 == 1 {
+            let Some(raw) = bytes.get(at + 8..at + 16) else { return };
+            let Ok(raw) = <[u8; 8]>::try_from(raw) else { return };
+            let Ok(n) = usize::try_from(u64::from_be_bytes(raw)) else { return };
+            n
+        } else if size32 == 0 { end - at } else { size32 as usize };
+        if size < header { return; }
+        let Some(atom_end) = at.checked_add(size) else { return };
+        if atom_end > end { return; }
+        let payload = at + header;
+        if kind == b"covr" {
+            let mut child = payload;
+            while child.checked_add(8).is_some_and(|v| v <= atom_end) {
+                let child_size = match mp4_u32(bytes, child) { Some(v) => v as usize, None => break };
+                if child_size < 16 || child.checked_add(child_size).is_none_or(|v| v > atom_end) { break; }
+                if bytes.get(child + 4..child + 8) == Some(&b"data"[..]) && out.len() < 8 {
+                    let image_start = child + 16;
+                    let image_end = child + child_size;
+                    if image_start < image_end && (image_end - image_start) as u64 <= MAX_COVER_BYTES {
+                        out.push(bytes[image_start..image_end].to_vec());
+                    }
+                }
+                child += child_size;
+            }
+        } else if kind == b"moov" || kind == b"udta" || kind == b"meta" || kind == b"ilst" {
+            let child_start = if kind == b"meta" { payload.saturating_add(4) } else { payload };
+            if child_start <= atom_end { mp4_ilst_covers(bytes, child_start, atom_end, depth + 1, out); }
+        }
+        at = atom_end;
+    }
+}
+
+/// Reads the moov metadata without loading mdat or decoding video frames.
+/// FFmpeg commonly exposes this same covr artwork as an attached_pic stream.
+fn embedded_mp4_covers(path: &Path) -> Option<Vec<Vec<u8>>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let mut offset = 0u64;
+    while offset.checked_add(8)? <= file_len {
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        let mut header = [0u8; 16];
+        file.read_exact(&mut header[..8]).ok()?;
+        let size32 = u32::from_be_bytes(header[..4].try_into().ok()?);
+        let kind = &header[4..8];
+        let (size, header_len) = if size32 == 1 {
+            file.read_exact(&mut header[8..16]).ok()?;
+            (u64::from_be_bytes(header[8..16].try_into().ok()?), 16u64)
+        } else if size32 == 0 { (file_len - offset, 8u64) } else { (u64::from(size32), 8u64) };
+        if size < header_len || offset.checked_add(size)? > file_len { return None; }
+        if kind == b"moov" {
+            if size > MAX_MP4_METADATA_BYTES { return None; }
+            let payload_len = usize::try_from(size - header_len).ok()?;
+            let mut payload = vec![0; payload_len];
+            file.read_exact(&mut payload).ok()?;
+            let mut covers = Vec::new();
+            mp4_ilst_covers(&payload, 0, payload.len(), 0, &mut covers);
+            return Some(covers);
+        }
+        offset = offset.checked_add(size)?;
+    }
+    Some(Vec::new())
 }
 
 /// Decodes a cover to straight-alpha BGRA, preserving its aspect ratio and bounding its longest side.
@@ -270,13 +357,14 @@ fn video_cover(path: &Path, size: u32) -> Option<Bgra> {
     if !is_mkv && !ext.eq_ignore_ascii_case("mp4") {
         return None;
     }
-    if is_mkv {
-        if let Some(covers) = embedded_mkv_covers(path) {
-            for (_, bytes) in covers {
-                if let Some(pic) = decode_cover(&bytes, size) {
-                    return Some(pic);
-                }
-            }
+    let embedded = if is_mkv {
+        embedded_mkv_covers(path).map(|items| items.into_iter().map(|(_, bytes)| bytes).collect())
+    } else {
+        embedded_mp4_covers(path)
+    };
+    if let Some(covers) = embedded {
+        for bytes in covers {
+            if let Some(pic) = decode_cover(&bytes, size) { return Some(pic); }
         }
     }
     sibling_folder_cover(path, size)
@@ -512,19 +600,61 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
-    /// Attachments with a non-JPEG MIME type or a different filename are not accepted as covers.
+    /// PNG attachments and non-standard image names are accepted for decoder validation.
     #[test]
-    fn mkv_ignores_non_jpeg_or_unrecognised_attachments() {
+    fn mkv_accepts_png_and_nonstandard_image_attachment_names() {
         let mut attachments = Vec::new();
-        attachments.extend(ebml_test_attached("cover.png", "image/png", b"not a jpeg"));
-        attachments.extend(ebml_test_attached("poster.jpg", "image/jpeg", b"not selected"));
+        attachments.extend(ebml_test_attached("cover.png", "image/png", b"png-bytes"));
+        attachments.extend(ebml_test_attached("poster.jpg", "application/octet-stream", b"jpeg-bytes"));
         let attachments = ebml_test_element(&[0x19, 0x41, 0xA4, 0x69], &attachments);
         let segment = ebml_test_element(&[0x18, 0x53, 0x80, 0x67], &attachments);
         let mut bytes = ebml_test_element(&[0x1A, 0x45, 0xDF, 0xA3], &[]);
         bytes.extend(segment);
-        let path = std::env::temp_dir().join(format!("rf-mkv-no-cover-{}.mkv", std::process::id()));
+        let path = std::env::temp_dir().join(format!("rf-mkv-image-covers-{}.mkv", std::process::id()));
         std::fs::write(&path, bytes).unwrap();
-        assert!(embedded_mkv_covers(&path).unwrap().is_empty());
+        let covers = embedded_mkv_covers(&path).unwrap();
+        assert_eq!(covers.len(), 2);
+        assert!(covers.iter().any(|(name, data)| name == "cover.png" && data == b"png-bytes"));
+        assert!(covers.iter().any(|(name, data)| name == "poster.jpg" && data == b"jpeg-bytes"));
+        let _ = std::fs::remove_file(path);
+    }
+
+
+    fn mp4_test_atom(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(payload.len() + 8);
+        out.extend_from_slice(&((payload.len() + 8) as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn mp4_reads_covr_data_artwork() {
+        let mut data_payload = Vec::new();
+        data_payload.extend_from_slice(&13u32.to_be_bytes());
+        data_payload.extend_from_slice(&0u32.to_be_bytes());
+        data_payload.extend_from_slice(b"jpeg-cover");
+        let data = mp4_test_atom(b"data", &data_payload);
+        let covr = mp4_test_atom(b"covr", &data);
+        let ilst = mp4_test_atom(b"ilst", &covr);
+        let mut meta_payload = vec![0, 0, 0, 0];
+        meta_payload.extend(ilst);
+        let meta = mp4_test_atom(b"meta", &meta_payload);
+        let udta = mp4_test_atom(b"udta", &meta);
+        let moov = mp4_test_atom(b"moov", &udta);
+        let path = std::env::temp_dir().join(format!("rf-mp4-cover-{}.mp4", std::process::id()));
+        std::fs::write(&path, &moov).unwrap();
+        let covers = embedded_mp4_covers(&path).unwrap();
+        assert_eq!(covers, vec![b"jpeg-cover".to_vec()]);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn mp4_without_moov_artwork_returns_empty() {
+        let ftyp = mp4_test_atom(b"ftyp", b"isom0000");
+        let path = std::env::temp_dir().join(format!("rf-mp4-no-cover-{}.mp4", std::process::id()));
+        std::fs::write(&path, ftyp).unwrap();
+        assert!(embedded_mp4_covers(&path).unwrap().is_empty());
         let _ = std::fs::remove_file(path);
     }
 
