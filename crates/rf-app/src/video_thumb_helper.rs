@@ -458,6 +458,59 @@ fn is_black(bgra: &[u8]) -> bool {
 mod tests {
     use super::*;
 
+    fn ebml_test_element(id: &[u8], payload: &[u8]) -> Vec<u8> {
+        assert!(payload.len() < 127);
+        let mut out = id.to_vec();
+        out.push(payload.len() as u8);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn ebml_test_attached(name: &str, mime: &str, data: &[u8]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend(ebml_test_element(&[0x46, 0x6E], name.as_bytes()));
+        payload.extend(ebml_test_element(&[0x46, 0x60], mime.as_bytes()));
+        payload.extend(ebml_test_element(&[0x46, 0x5C], data));
+        ebml_test_element(&[0x61, 0xA7], &payload)
+    }
+
+    /// Embedded cover.jpg wins over folder.jpg even when it appears later in the Attachments element.
+    #[test]
+    fn mkv_embedded_cover_selection_prefers_cover_jpg() {
+        let mut attachments = Vec::new();
+        attachments.extend(ebml_test_attached("folder.jpg", "image/jpeg", b"folder"));
+        attachments.extend(ebml_test_attached("cover.jpg", "image/jpeg", b"cover"));
+        let attachments = ebml_test_element(&[0x19, 0x41, 0xA4, 0x69], &attachments);
+        let segment = ebml_test_element(&[0x18, 0x53, 0x80, 0x67], &attachments);
+        let mut bytes = ebml_test_element(&[0x1A, 0x45, 0xDF, 0xA3], &[]);
+        bytes.extend(segment);
+        let path = std::env::temp_dir().join(format!("rf-mkv-cover-{}.mkv", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        assert_eq!(embedded_mkv_cover(&path).as_deref(), Some(&b"cover"[..]));
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// Attachments with a non-JPEG MIME type or a different filename are not accepted as covers.
+    #[test]
+    fn mkv_ignores_non_jpeg_or_unrecognised_attachments() {
+        let mut attachments = Vec::new();
+        attachments.extend(ebml_test_attached("cover.png", "image/png", b"not a jpeg"));
+        attachments.extend(ebml_test_attached("poster.jpg", "image/jpeg", b"not selected"));
+        let attachments = ebml_test_element(&[0x19, 0x41, 0xA4, 0x69], &attachments);
+        let segment = ebml_test_element(&[0x18, 0x53, 0x80, 0x67], &attachments);
+        let mut bytes = ebml_test_element(&[0x1A, 0x45, 0xDF, 0xA3], &[]);
+        bytes.extend(segment);
+        let path = std::env::temp_dir().join(format!("rf-mkv-no-cover-{}.mkv", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        assert!(embedded_mkv_cover(&path).is_none());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn an_invalid_image_is_not_a_cover() {
+        assert!(decode_cover(b"not an image", 256).is_none());
+    }
+
     /// A black picture is not a thumbnail; a dark but not black one is.
     #[test]
     fn a_place_is_decoded_from_the_seek_point_before_it() {
