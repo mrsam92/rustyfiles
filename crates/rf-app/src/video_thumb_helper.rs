@@ -461,7 +461,7 @@ mod tests {
     fn ebml_test_element(id: &[u8], payload: &[u8]) -> Vec<u8> {
         assert!(payload.len() < 127);
         let mut out = id.to_vec();
-        out.push(payload.len() as u8);
+        out.push(0x80 | payload.len() as u8);
         out.extend_from_slice(payload);
         out
     }
