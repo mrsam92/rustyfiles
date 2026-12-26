@@ -192,7 +192,10 @@ fn embedded_mkv_cover(path: &Path) -> Option<Vec<u8>> {
     // EBML header, then Segment. Refuse malformed or implausibly large metadata scans.
     let (ebml_id, ebml_size, _) = ebml_header(&mut file)?;
     if ebml_id != 0x1A45_DFA3 { return None; }
-    file.seek(SeekFrom::Current(ebml_size? as i64)).ok()?;
+    let ebml_payload = ebml_size?;
+    let after_ebml = file.stream_position().ok()?.checked_add(ebml_payload)?;
+    if after_ebml > file_len { return None; }
+    file.seek(SeekFrom::Start(after_ebml)).ok()?;
     let (segment_id, segment_size, _) = ebml_header(&mut file)?;
     if segment_id != EBML_SEGMENT { return None; }
     let segment_start = file.stream_position().ok()?;
@@ -227,6 +230,14 @@ fn embedded_mkv_cover(path: &Path) -> Option<Vec<u8>> {
 
 /// Decodes a cover to straight-alpha BGRA, preserving its aspect ratio and bounding its longest side.
 fn decode_cover(bytes: &[u8], size: u32) -> Option<Bgra> {
+    // Reject pathological dimensions before allocating the decoded pixel buffer.
+    let (source_width, source_height) = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format().ok()?.into_dimensions().ok()?;
+    if source_width == 0 || source_height == 0 || source_width > 16_384 || source_height > 16_384
+        || u64::from(source_width) * u64::from(source_height) > 64 * 1024 * 1024
+    {
+        return None;
+    }
     let image = image::load_from_memory(bytes).ok()?;
     let image = image.thumbnail(size.clamp(16, 1024), size.clamp(16, 1024)).to_rgba8();
     let (width, height) = image.dimensions();
@@ -251,7 +262,11 @@ fn sibling_folder_cover(path: &Path, size: u32) -> Option<Bgra> {
 
 /// Cover selection is separate from frame decoding: invalid or unsupported images simply fall through.
 fn video_cover(path: &Path, size: u32) -> Option<Bgra> {
-    let is_mkv = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mkv"));
+    let ext = path.extension()?;
+    let is_mkv = ext.eq_ignore_ascii_case("mkv");
+    if !is_mkv && !ext.eq_ignore_ascii_case("mp4") {
+        return None;
+    }
     if is_mkv {
         if let Some(bytes) = embedded_mkv_cover(path) {
             if let Some(pic) = decode_cover(&bytes, size) {
