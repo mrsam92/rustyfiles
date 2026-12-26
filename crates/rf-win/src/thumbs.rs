@@ -1091,14 +1091,7 @@ fn remade_thumbnail(req: &Request) -> Option<Arc<Bgra>> {
         .then(|| crate::look::decode::own_picture_thumbnail(&req.path, req.size))
         .flatten();
     let made = direct.or_else(|| get_image(&req.path, req.size, req.kind).ok())?;
-    let made = Arc::new(fit_to(made, kept_px(req.size, req.fit)));
-    let kind = if matches!(req.kind, Kind::Icon) { KEPT_ICON } else { 1 };
-    if let Some((store, key)) = crate::thumb_disk::key_for(&req.path, req.size, req.fit.unwrap_or(0), kind) {
-        let identity = video_cover_cache_identity(&req.path);
-        let key = if identity.is_empty() { key } else { key.with_extra(&identity) };
-        crate::thumb_disk::put_later(store, key, made.clone());
-    }
-    Some(made)
+    Some(Arc::new(fit_to(made, kept_px(req.size, req.fit))))
 }
 
 /// Whether `name` is a file whose picture is its own (a program, an icon, a shortcut).
