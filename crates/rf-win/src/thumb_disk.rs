@@ -618,6 +618,18 @@ mod tests {
     }
 
     #[test]
+    fn an_external_picture_input_changes_the_cache_key() {
+        let base = key(1);
+        assert_eq!(base.name(), base.clone().with_extra("").name());
+        assert_ne!(base.name(), base.clone().with_extra("folder.jpg|123|456").name());
+        assert_ne!(
+            base.clone().with_extra("folder.jpg|123|456").name(),
+            base.with_extra("folder.jpg|124|456").name(),
+            "a changed sidecar size or timestamp is a different cache entry"
+        );
+    }
+
+    #[test]
     fn a_changed_file_has_another_key() {
         let base = key(1);
         assert_eq!(base.name(), key(1).name());
