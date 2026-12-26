@@ -1105,6 +1105,23 @@ const KEPT_FOLDER: u8 = 7;
 // Videos kept under 1 that start black had Windows' choice: the player's icon, or the same intro on every episode (issue 5878).
 const KEPT_VIDEO: u8 = 8;
 
+/// A sibling cover's identity is part of the video thumbnail cache key. Missing covers are distinct from present ones;
+/// replacing a cover at the same path is detected by its size and last-write time.
+fn video_cover_cache_identity(path: &Path) -> String {
+    let is_video = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4") || e.eq_ignore_ascii_case("mkv"));
+    if !is_video {
+        return String::new();
+    }
+    let Some(cover) = path.parent().map(|p| p.join("folder.jpg")) else { return "no-parent".into() };
+    match std::fs::metadata(&cover) {
+        Ok(m) if m.is_file() => {
+            let modified = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+            format!("{}|{}|{}", cover.to_string_lossy().to_lowercase(), m.len(), modified)
+        }
+        _ => "missing-folder-jpg".into(),
+    }
+}
+
 /// Whether `path` has the name of a video our own engine makes the picture of (`rustdecoder::container::EXTENSIONS`).
 fn is_video_name(path: &Path) -> bool {
     const EXTS: [&str; 16] = ["mp4", "m4v", "mov", "3gp", "3g2", "mkv", "webm", "ts", "m2ts", "mts", "avi", "mpg", "mpeg", "m2v", "vob", "mxf"];
@@ -1174,7 +1191,9 @@ fn make_or_read_with_cache(
     let kind = if req.path.is_dir() { KEPT_FOLDER } else { kind };
     let fit = req.fit.unwrap_or(0);
     let force_rebuild = needs_rebuild_for_gen(&req.path, req.size, fit, kind, dir_gen);
-    let cache_entry = disk_key(&req.path, req.size, fit, kind);
+    let cover_identity = video_cover_cache_identity(&req.path);
+    let cache_entry = disk_key(&req.path, req.size, fit, kind)
+        .map(|(store, key)| (store, key.with_extra(&cover_identity)));
     if force_rebuild {
         let made = remade_thumbnail(req);
         if let Some(b) = &made {
