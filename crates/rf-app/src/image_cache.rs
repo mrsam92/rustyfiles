@@ -150,11 +150,22 @@ pub(crate) fn picture_generation(dir: &Path, name: &str) -> u32 {
 /// "pending" and the pane would wait behind the list again (no size is shared today; this keeps it so).
 /// Includes both `file_size` and the folder's F5 refresh generation alongside modification and creation times so external tools that
 /// rewrite images while preserving `Date Modified` (issue #4192) get fresh thumbnails and previews.
+/// A video's sibling folder.jpg participates in the in-memory thumbnail key too, so a cover added or replaced
+/// while the video remains unchanged is requested again without requiring an application restart.
+fn video_sidecar_identity(dir: &Path, name: &str) -> Option<(u64, u128)> {
+    let ext = Path::new(name).extension()?.to_str()?;
+    if !ext.eq_ignore_ascii_case("mp4") && !ext.eq_ignore_ascii_case("mkv") { return None; }
+    let metadata = std::fs::metadata(dir.join("folder.jpg")).ok().filter(|m| m.is_file())?;
+    let modified = metadata.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?.as_nanos();
+    Some((metadata.len(), modified))
+}
+
 fn file_picture_key(pane: bool, dir: &Path, name: &str, timestamps: &impl Hash, file_size: u64, size: impl Hash) -> u64 {
     // (a program's or a shortcut's picture is asked for again after F5, as its row icon is)
     let generation = if rf_win::thumbs::has_own_picture(name) { FOLDER_ICON_GEN.load(std::sync::atomic::Ordering::Relaxed) } else { 0 };
     let dir_gen = picture_generation(dir, name);
-    key_of(&[&(if pane { "pane" } else { "thumb" }), &dir, &name, timestamps, &file_size, &size, &generation, &dir_gen])
+    let sidecar = video_sidecar_identity(dir, name);
+    key_of(&[&(if pane { "pane" } else { "thumb" }), &dir, &name, timestamps, &file_size, &size, &generation, &dir_gen, &sidecar])
 }
 
 fn shell_state_key(parsing: &str, px: u32, state: u8, fit: Option<u32>) -> u64 {
