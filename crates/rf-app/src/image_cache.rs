@@ -150,6 +150,9 @@ pub(crate) fn picture_generation(dir: &Path, name: &str) -> u32 {
 /// "pending" and the pane would wait behind the list again (no size is shared today; this keeps it so).
 /// Includes both `file_size` and the folder's F5 refresh generation alongside modification and creation times so external tools that
 /// rewrite images while preserving `Date Modified` (issue #4192) get fresh thumbnails and previews.
+/// The folder's F5 generation is part of the picture key: refreshing a directory re-asks its thumbnail,
+/// including when folder.jpg was replaced without changing the directory entry's timestamp.
+
 fn file_picture_key(pane: bool, dir: &Path, name: &str, timestamps: &impl Hash, file_size: u64, size: impl Hash) -> u64 {
     // (a program's or a shortcut's picture is asked for again after F5, as its row icon is)
     let generation = if rf_win::thumbs::has_own_picture(name) { FOLDER_ICON_GEN.load(std::sync::atomic::Ordering::Relaxed) } else { 0 };
@@ -1220,10 +1223,18 @@ impl ImageCache {
         let sure_thumb = crate::icons::has_sure_thumbnail(e)
             || cloud
             || (!e.is_dir() && !e.is_cloud_placeholder() && self.entry_category(dir, e, cx) == crate::icons::Category::Video);
+        // READONLY/SYSTEM only marks a folder as potentially customised. Check desktop.ini itself before
+        // suppressing its content thumbnail: many older folders carry READONLY and a desktop.ini with
+        // only view/localisation settings, while their folder.jpg is still their actual thumbnail.
+        let shell_own = if e.is_dir() {
+            self.folder_check_async(dir.join(&*e.name), e.modified_ms, e.attrs, cx)
+        } else {
+            shell_own_picture(e)
+        };
         // The theme folder's picture for what has no content picture (a folder too: the theme's folder wins over its preview).
         let ext = crate::icons::icon_ext(e);
         if !sure_thumb
-            && let Some(f) = self.theme_icon_for(dir, e, ext, shell_own_picture(e), cx)
+            && let Some(f) = self.theme_icon_for(dir, e, ext, shell_own, cx)
         {
             return self.theme_icon(f, size, cx);
         }
@@ -1238,7 +1249,7 @@ impl ImageCache {
         // as in `native_icon` (its address is a web one to the shell: a globe in every tile and in the preview pane, issue 1379)
         let sftp = rf_win::sftp::is_sftp(dir);
         // In native mode (or when the pack has no folder icon), a plain folder at >= 64px shows Explorer's folder preview.
-        let own = shell_own_picture(e) && !sftp;
+        let own = shell_own && !sftp;
         let folder_preview = e.is_dir()
             && size >= FOLDER_PREVIEW_MIN
             && !own
@@ -1668,6 +1679,15 @@ mod tests {
         std::fs::write(&icon, b"ico").unwrap();
         let e = || Entry::new("Eigene", EntryKind::Dir, 0, 0, 0, 0x10 | 0x1);
         assert!(!folder_keeps_shell_icon(&root, &e()), "READONLY with no desktop.ini");
+        // Existing folders often have a desktop.ini containing only Flags/ViewState. It must not
+        // turn READONLY into a custom-icon decision or suppress folder.jpg thumbnails.
+        std::fs::write(folder.join("folder.jpg"), b"test cover").unwrap();
+        std::fs::write(
+            folder.join("desktop.ini"),
+            "[.ShellClassInfo]\r\nFlags=0\r\n[ViewState]\r\nMode=\r\nVid=\r\nFolderType=Generic\r\n",
+        ).unwrap();
+        refresh_folder_icons();
+        assert!(!folder_keeps_shell_icon(&root, &e()), "Flags/ViewState without an icon is not a custom icon");
         std::fs::write(folder.join("desktop.ini"), "[.ShellClassInfo]\nLocalizedResourceName=@shell32.dll,-42\n").unwrap();
         refresh_folder_icons();
         assert!(!folder_keeps_shell_icon(&root, &e()), "localization is not an icon");

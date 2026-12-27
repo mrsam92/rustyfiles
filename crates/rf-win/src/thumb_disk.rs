@@ -77,6 +77,16 @@ impl Key {
         Self { text: format!("{p}\n{size}\n{mtime_ns}\n{px}\n{fit}\n{kind}"), box_px: if fit > 0 { fit } else { px } }
     }
 
+    /// Adds the identity of an external input used to make this picture (for example a video's sidecar cover).
+    /// It is part of both the cache filename and the full text checked on a cache hit.
+    pub fn with_extra(mut self, extra: &str) -> Self {
+        if !extra.is_empty() {
+            self.text.push_str("\nextra:");
+            self.text.push_str(extra);
+        }
+        self
+    }
+
     /// A picture that is small in the file itself (pixel art, a game's texture), not one made small for its tile: it is drawn
     /// enlarged, where a JPEG's smeared colours show in every pixel (issue 3539). Such a picture is kept without loss, a few KB.
     fn came_small(&self, w: u32, h: u32) -> bool {
@@ -607,6 +617,18 @@ mod tests {
 
     fn key(n: u64) -> Key {
         Key::new(Path::new(r"C:\Pictures\A.jpg"), 1000, n, 256, 0, 1)
+    }
+
+    #[test]
+    fn an_external_picture_input_changes_the_cache_key() {
+        let base = key(1);
+        assert_eq!(base.name(), base.clone().with_extra("").name());
+        assert_ne!(base.name(), base.clone().with_extra("folder.jpg|123|456").name());
+        assert_ne!(
+            base.clone().with_extra("folder.jpg|123|456").name(),
+            base.with_extra("folder.jpg|124|456").name(),
+            "a changed sidecar size or timestamp is a different cache entry"
+        );
     }
 
     #[test]

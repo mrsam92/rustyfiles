@@ -110,10 +110,274 @@ fn allowed(path: &Path) -> bool {
         && std::fs::metadata(path).is_ok_and(|m| m.is_file() || for_shell)
 }
 
+/// Matroska element IDs used to read attached cover images without decoding the video.
+const EBML_SEGMENT: u32 = 0x1853_8067;
+const EBML_ATTACHMENTS: u32 = 0x1941_A469;
+const EBML_ATTACHED_FILE: u32 = 0x61A7;
+const EBML_FILE_NAME: u32 = 0x466E;
+const EBML_FILE_MIME: u32 = 0x4660;
+const EBML_FILE_DATA: u32 = 0x465C;
+const MAX_COVER_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Reads an EBML variable-length integer. IDs retain their marker; sizes have it stripped.
+fn ebml_vint(file: &mut std::fs::File, keep_marker: bool) -> Option<(u64, usize)> {
+    use std::io::Read;
+    let mut first = [0u8; 1];
+    file.read_exact(&mut first).ok()?;
+    if first[0] == 0 { return None; }
+    let len = first[0].leading_zeros() as usize + 1;
+    if len > 8 { return None; }
+    let mut value = if keep_marker { first[0] as u64 } else { (first[0] & (0xff >> len)) as u64 };
+    for _ in 1..len {
+        let mut b = [0u8; 1];
+        file.read_exact(&mut b).ok()?;
+        value = (value << 8) | u64::from(b[0]);
+    }
+    Some((value, len))
+}
+
+/// Reads one EBML element header at the current file position.
+fn ebml_header(file: &mut std::fs::File) -> Option<(u32, Option<u64>, u64)> {
+    let (id, id_len) = ebml_vint(file, true)?;
+    let (size, size_len) = ebml_vint(file, false)?;
+    // All-one size payload means unknown length.
+    let bits = 7 * size_len;
+    let unknown = bits < 64 && size == ((1u64 << bits) - 1);
+    Some((id as u32, (!unknown).then_some(size), (id_len + size_len) as u64))
+}
+
+/// Reads an attachment entry with bounded payloads. Image validity is checked by the decoder.
+fn read_attached_file(file: &mut std::fs::File, end: u64) -> Option<(String, Vec<u8>)> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut name = String::new();
+    let mut mime = String::new();
+    let mut data = None;
+    while file.stream_position().ok()? < end {
+        let (id, size, _) = ebml_header(file)?;
+        let size = size?;
+        let start = file.stream_position().ok()?;
+        let next = start.checked_add(size)?;
+        if next > end { return None; }
+        match id {
+            EBML_FILE_NAME if size <= 1024 => {
+                let mut bytes = vec![0; size as usize];
+                file.read_exact(&mut bytes).ok()?;
+                name = String::from_utf8_lossy(&bytes).trim_end_matches('\0').to_string();
+            }
+            EBML_FILE_MIME if size <= 256 => {
+                let mut bytes = vec![0; size as usize];
+                file.read_exact(&mut bytes).ok()?;
+                mime = String::from_utf8_lossy(&bytes).trim_end_matches('\0').to_ascii_lowercase();
+            }
+            EBML_FILE_DATA if size > 0 && size <= MAX_COVER_BYTES => {
+                let mut bytes = vec![0; size as usize];
+                file.read_exact(&mut bytes).ok()?;
+                data = Some(bytes);
+            }
+            _ => { file.seek(SeekFrom::Start(next)).ok()?; }
+        }
+    }
+    let leaf = std::path::Path::new(&name).file_name()
+        .map(|v| v.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_else(|| "attachment".to_string());
+    let bytes = data?;
+    let looks_like_image = mime.starts_with("image/")
+        || matches!(std::path::Path::new(&leaf).extension().and_then(|v| v.to_str()).unwrap_or("").to_ascii_lowercase().as_str(),
+            "jpg" | "jpeg" | "png" | "webp" | "bmp" | "gif" | "tif" | "tiff");
+    looks_like_image.then_some((leaf, bytes))
+}
+
+/// Finds a JPEG attachment in a Matroska Segment. Clusters are skipped by their declared size; no video payload is read.
+fn embedded_mkv_covers(path: &Path) -> Option<Vec<(String, Vec<u8>)>> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    // EBML header, then Segment. Refuse malformed or implausibly large metadata scans.
+    let (ebml_id, ebml_size, _) = ebml_header(&mut file)?;
+    if ebml_id != 0x1A45_DFA3 { return None; }
+    let ebml_payload = ebml_size?;
+    let after_ebml = file.stream_position().ok()?.checked_add(ebml_payload)?;
+    if after_ebml > file_len { return None; }
+    file.seek(SeekFrom::Start(after_ebml)).ok()?;
+    let (segment_id, segment_size, _) = ebml_header(&mut file)?;
+    if segment_id != EBML_SEGMENT { return None; }
+    let segment_start = file.stream_position().ok()?;
+    let segment_end = segment_start.saturating_add(segment_size.unwrap_or(file_len.saturating_sub(segment_start))).min(file_len);
+    let mut covers: Vec<(String, Vec<u8>)> = Vec::new();
+    while file.stream_position().ok()? < segment_end {
+        let (id, size, _) = ebml_header(&mut file)?;
+        let size = size?;
+        let start = file.stream_position().ok()?;
+        let end = start.checked_add(size)?;
+        if end > segment_end { return None; }
+        if id == EBML_ATTACHMENTS {
+            while file.stream_position().ok()? < end {
+                let (child_id, child_size, _) = ebml_header(&mut file)?;
+                let child_size = child_size?;
+                let child_start = file.stream_position().ok()?;
+                let child_end = child_start.checked_add(child_size)?;
+                if child_end > end { return None; }
+                if child_id == EBML_ATTACHED_FILE && covers.len() < 8 {
+                    if let Some((name, bytes)) = read_attached_file(&mut file, child_end) {
+                        if !covers.iter().any(|(known, _)| known == &name) {
+                            covers.push((name, bytes));
+                        }
+                    }
+                }
+                file.seek(SeekFrom::Start(child_end)).ok()?;
+            }
+        }
+        file.seek(SeekFrom::Start(end)).ok()?;
+    }
+    // Prefer conventional cover names, but also accept other valid image attachments.
+    covers.sort_by_key(|(name, _)| match name.as_str() {
+        "cover.jpg" | "cover.jpeg" | "cover.png" | "cover.webp" => 0,
+        "folder.jpg" | "folder.jpeg" | "folder.png" | "folder.webp" => 1,
+        "poster.jpg" | "poster.jpeg" | "poster.png" | "poster.webp" => 2,
+        _ => 3,
+    });
+    Some(covers)
+}
+
+
+const MAX_MP4_METADATA_BYTES: u64 = 64 * 1024 * 1024;
+
+fn mp4_u32(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(bytes.get(at..at.checked_add(4)?)?.try_into().ok()?))
+}
+
+/// Walks ISO BMFF metadata containers and collects image payloads from ilst/covr/data.
+fn mp4_ilst_covers(bytes: &[u8], start: usize, end: usize, depth: usize, out: &mut Vec<Vec<u8>>) {
+    if depth > 12 || end > bytes.len() || start > end { return; }
+    let mut at = start;
+    while at.checked_add(8).is_some_and(|v| v <= end) {
+        let size32 = match mp4_u32(bytes, at) { Some(v) => v, None => return };
+        let kind = match bytes.get(at + 4..at + 8) { Some(v) => v, None => return };
+        let header = if size32 == 1 { 16usize } else { 8usize };
+        let size = if size32 == 1 {
+            let Some(raw) = bytes.get(at + 8..at + 16) else { return };
+            let Ok(raw) = <[u8; 8]>::try_from(raw) else { return };
+            let Ok(n) = usize::try_from(u64::from_be_bytes(raw)) else { return };
+            n
+        } else if size32 == 0 { end - at } else { size32 as usize };
+        if size < header { return; }
+        let Some(atom_end) = at.checked_add(size) else { return };
+        if atom_end > end { return; }
+        let payload = at + header;
+        if kind == b"covr" {
+            let mut child = payload;
+            while child.checked_add(8).is_some_and(|v| v <= atom_end) {
+                let child_size = match mp4_u32(bytes, child) { Some(v) => v as usize, None => break };
+                if child_size < 16 || child.checked_add(child_size).is_none_or(|v| v > atom_end) { break; }
+                if bytes.get(child + 4..child + 8) == Some(&b"data"[..]) && out.len() < 8 {
+                    let image_start = child + 16;
+                    let image_end = child + child_size;
+                    if image_start < image_end && (image_end - image_start) as u64 <= MAX_COVER_BYTES {
+                        out.push(bytes[image_start..image_end].to_vec());
+                    }
+                }
+                child += child_size;
+            }
+        } else if kind == b"moov" || kind == b"udta" || kind == b"meta" || kind == b"ilst" {
+            let child_start = if kind == b"meta" { payload.saturating_add(4) } else { payload };
+            if child_start <= atom_end { mp4_ilst_covers(bytes, child_start, atom_end, depth + 1, out); }
+        }
+        at = atom_end;
+    }
+}
+
+/// Reads the moov metadata without loading mdat or decoding video frames.
+/// FFmpeg commonly exposes this same covr artwork as an attached_pic stream.
+fn embedded_mp4_covers(path: &Path) -> Option<Vec<Vec<u8>>> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut file = std::fs::File::open(path).ok()?;
+    let file_len = file.metadata().ok()?.len();
+    let mut offset = 0u64;
+    while offset.checked_add(8)? <= file_len {
+        file.seek(SeekFrom::Start(offset)).ok()?;
+        let mut header = [0u8; 16];
+        file.read_exact(&mut header[..8]).ok()?;
+        let size32 = u32::from_be_bytes(header[..4].try_into().ok()?);
+        let kind = &header[4..8];
+        let (size, header_len) = if size32 == 1 {
+            file.read_exact(&mut header[8..16]).ok()?;
+            (u64::from_be_bytes(header[8..16].try_into().ok()?), 16u64)
+        } else if size32 == 0 { (file_len - offset, 8u64) } else { (u64::from(size32), 8u64) };
+        if size < header_len || offset.checked_add(size)? > file_len { return None; }
+        if kind == b"moov" {
+            if size > MAX_MP4_METADATA_BYTES { return None; }
+            let payload_len = usize::try_from(size - header_len).ok()?;
+            let mut payload = vec![0; payload_len];
+            file.read_exact(&mut payload).ok()?;
+            let mut covers = Vec::new();
+            mp4_ilst_covers(&payload, 0, payload.len(), 0, &mut covers);
+            return Some(covers);
+        }
+        offset = offset.checked_add(size)?;
+    }
+    Some(Vec::new())
+}
+
+/// Decodes a cover to straight-alpha BGRA, preserving its aspect ratio and bounding its longest side.
+fn decode_cover(bytes: &[u8], size: u32) -> Option<Bgra> {
+    // Reject pathological dimensions before allocating the decoded pixel buffer.
+    let (source_width, source_height) = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format().ok()?.into_dimensions().ok()?;
+    if source_width == 0 || source_height == 0 || source_width > 16_384 || source_height > 16_384
+        || u64::from(source_width) * u64::from(source_height) > 64 * 1024 * 1024
+    {
+        return None;
+    }
+    let image = image::load_from_memory(bytes).ok()?;
+    let image = image.thumbnail(size.clamp(16, 1024), size.clamp(16, 1024)).to_rgba8();
+    let (width, height) = image.dimensions();
+    if width == 0 || height == 0 || width > crate::video_thumb::MAX_SIDE || height > crate::video_thumb::MAX_SIDE {
+        return None;
+    }
+    let mut data = image.into_raw();
+    for pixel in data.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    Some(Bgra { width, height, data })
+}
+
+/// A sibling folder.jpg is the sidecar cover for MP4 and the fallback cover for MKV.
+fn sibling_folder_cover(path: &Path, size: u32) -> Option<Bgra> {
+    let cover = path.parent()?.join("folder.jpg");
+    let meta = std::fs::metadata(&cover).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_COVER_BYTES { return None; }
+    let bytes = std::fs::read(cover).ok()?;
+    decode_cover(&bytes, size)
+}
+
+/// Cover selection is separate from frame decoding: invalid or unsupported images simply fall through.
+fn video_cover(path: &Path, size: u32) -> Option<Bgra> {
+    let ext = path.extension()?;
+    let is_mkv = ext.eq_ignore_ascii_case("mkv");
+    if !is_mkv && !ext.eq_ignore_ascii_case("mp4") {
+        return None;
+    }
+    let embedded = if is_mkv {
+        embedded_mkv_covers(path).map(|items| items.into_iter().map(|(_, bytes)| bytes).collect())
+    } else {
+        embedded_mp4_covers(path)
+    };
+    if let Some(covers) = embedded {
+        for bytes in covers {
+            if let Some(pic) = decode_cover(&bytes, size) { return Some(pic); }
+        }
+    }
+    sibling_folder_cover(path, size)
+}
+
 /// Opens the file, decodes its first picture and makes the thumbnail on the GPU. A video that starts black (a fade, a film's or an
 /// episode's titles) gives a picture from further in: left to Windows, a folder of episodes showed the streaming service's intro on
 /// every one, or only the player's icon where Windows has no decoder for the codec.
 fn make(converters: &mut HashMap<usize, Converter>, path: &Path, size: u32) -> Option<Bgra> {
+    // Covers are cheap metadata/picture reads; use them before starting the video decoder.
+    if let Some(cover) = video_cover(path, size) {
+        return Some(cover);
+    }
     // (counted from here: opening a long film and its first picture take from the same 5 s)
     let until = Instant::now() + FURTHER_LIMIT;
     // (only the start of a Matroska file is indexed: its whole table of a long film took over 5 s, issue 2116)
@@ -301,6 +565,103 @@ fn is_black(bgra: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ebml_test_element(id: &[u8], payload: &[u8]) -> Vec<u8> {
+        assert!(payload.len() < 127);
+        let mut out = id.to_vec();
+        out.push(0x80 | payload.len() as u8);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn ebml_test_attached(name: &str, mime: &str, data: &[u8]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        payload.extend(ebml_test_element(&[0x46, 0x6E], name.as_bytes()));
+        payload.extend(ebml_test_element(&[0x46, 0x60], mime.as_bytes()));
+        payload.extend(ebml_test_element(&[0x46, 0x5C], data));
+        ebml_test_element(&[0x61, 0xA7], &payload)
+    }
+
+    /// Embedded cover.jpg wins over folder.jpg even when it appears later in the Attachments element.
+    #[test]
+    fn mkv_embedded_cover_selection_prefers_cover_jpg() {
+        let mut attachments = Vec::new();
+        attachments.extend(ebml_test_attached("folder.jpg", "image/jpeg", b"folder"));
+        attachments.extend(ebml_test_attached("cover.jpg", "image/jpeg", b"cover"));
+        let attachments = ebml_test_element(&[0x19, 0x41, 0xA4, 0x69], &attachments);
+        let segment = ebml_test_element(&[0x18, 0x53, 0x80, 0x67], &attachments);
+        let mut bytes = ebml_test_element(&[0x1A, 0x45, 0xDF, 0xA3], &[]);
+        bytes.extend(segment);
+        let path = std::env::temp_dir().join(format!("rf-mkv-cover-{}.mkv", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let covers = embedded_mkv_covers(&path).unwrap();
+                assert_eq!(covers.first().map(|(name, _)| name.as_str()), Some("cover.jpg"));
+                assert_eq!(covers.first().map(|(_, bytes)| bytes.as_slice()), Some(&b"cover"[..]));
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// PNG attachments and non-standard image names are accepted for decoder validation.
+    #[test]
+    fn mkv_accepts_png_and_nonstandard_image_attachment_names() {
+        let mut attachments = Vec::new();
+        attachments.extend(ebml_test_attached("cover.png", "image/png", b"png-bytes"));
+        attachments.extend(ebml_test_attached("poster.jpg", "application/octet-stream", b"jpeg-bytes"));
+        let attachments = ebml_test_element(&[0x19, 0x41, 0xA4, 0x69], &attachments);
+        let segment = ebml_test_element(&[0x18, 0x53, 0x80, 0x67], &attachments);
+        let mut bytes = ebml_test_element(&[0x1A, 0x45, 0xDF, 0xA3], &[]);
+        bytes.extend(segment);
+        let path = std::env::temp_dir().join(format!("rf-mkv-image-covers-{}.mkv", std::process::id()));
+        std::fs::write(&path, bytes).unwrap();
+        let covers = embedded_mkv_covers(&path).unwrap();
+        assert_eq!(covers.len(), 2);
+        assert!(covers.iter().any(|(name, data)| name == "cover.png" && data == b"png-bytes"));
+        assert!(covers.iter().any(|(name, data)| name == "poster.jpg" && data == b"jpeg-bytes"));
+        let _ = std::fs::remove_file(path);
+    }
+
+
+    fn mp4_test_atom(kind: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(payload.len() + 8);
+        out.extend_from_slice(&((payload.len() + 8) as u32).to_be_bytes());
+        out.extend_from_slice(kind);
+        out.extend_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn mp4_reads_covr_data_artwork() {
+        let mut data_payload = Vec::new();
+        data_payload.extend_from_slice(&13u32.to_be_bytes());
+        data_payload.extend_from_slice(&0u32.to_be_bytes());
+        data_payload.extend_from_slice(b"jpeg-cover");
+        let data = mp4_test_atom(b"data", &data_payload);
+        let covr = mp4_test_atom(b"covr", &data);
+        let ilst = mp4_test_atom(b"ilst", &covr);
+        let mut meta_payload = vec![0, 0, 0, 0];
+        meta_payload.extend(ilst);
+        let meta = mp4_test_atom(b"meta", &meta_payload);
+        let udta = mp4_test_atom(b"udta", &meta);
+        let moov = mp4_test_atom(b"moov", &udta);
+        let path = std::env::temp_dir().join(format!("rf-mp4-cover-{}.mp4", std::process::id()));
+        std::fs::write(&path, &moov).unwrap();
+        let covers = embedded_mp4_covers(&path).unwrap();
+        assert_eq!(covers, vec![b"jpeg-cover".to_vec()]);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn mp4_without_moov_artwork_returns_empty() {
+        let ftyp = mp4_test_atom(b"ftyp", b"isom0000");
+        let path = std::env::temp_dir().join(format!("rf-mp4-no-cover-{}.mp4", std::process::id()));
+        std::fs::write(&path, ftyp).unwrap();
+        assert!(embedded_mp4_covers(&path).unwrap().is_empty());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn an_invalid_image_is_not_a_cover() {
+        assert!(decode_cover(b"not an image", 256).is_none());
+    }
 
     /// A black picture is not a thumbnail; a dark but not black one is.
     #[test]

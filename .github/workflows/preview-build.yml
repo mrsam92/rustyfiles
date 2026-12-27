@@ -1,0 +1,36 @@
+name: Preview build (Windows x64)
+
+on:
+  push:
+    branches:
+      - feature/video-cover-thumbnails
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        uses: dtolnay/rust-toolchain@stable
+      - name: Test workspace
+        run: cargo test --workspace --locked
+      - name: Build Windows x64
+        run: cargo build --release --locked -p rf-app -p rf-dialog -p rf-shellguard -p rf-elevate -p rf-launcher
+      - name: Collect program files
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory publish | Out-Null
+          Copy-Item target/release/rustyfiles.exe, target/release/directlook.exe, target/release/rustyfiles-shellguard.exe, target/release/rustyfiles-elevated.exe, target/release/rustyfiles-launcher.exe, target/release/rustyfiles_dialog.dll, LICENSE publish
+          Compress-Archive -Path publish/* -DestinationPath rustyfiles-windows-x64-preview.zip
+      - name: Upload preview build
+        uses: actions/upload-artifact@v4
+        with:
+          name: rustyfiles-windows-x64-preview
+          path: rustyfiles-windows-x64-preview.zip
+          if-no-files-found: error
+          retention-days: 14

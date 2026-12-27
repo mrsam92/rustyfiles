@@ -441,6 +441,13 @@ pub fn get_image(path: &Path, size: u32, kind: Kind) -> anyhow::Result<Bgra> {
             return Ok(b);
         }
     }
+    // The familiar Explorer convention: a folder's own folder.jpg is its thumbnail. Keep custom desktop.ini icons
+    // above it, and leave plain-icon requests (tree, bookmarks, compact views) untouched.
+    if matches!(kind, Kind::Thumbnail) && path.is_dir()
+        && let Some(b) = folder_jpg_thumbnail(path, size)
+    {
+        return Ok(b);
+    }
     // A picture type whose thumbnail provider is a DLL from outside Windows is decoded here first, so that DLL is not loaded into this
     // process for a picture we can read ourselves (issue 3004: a NAS manager's provider crashed the program while a big folder of
     // JPEGs was scrolled). A file our decoders cannot read still goes to the shell, as before.
@@ -690,6 +697,36 @@ fn is_common_picture(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
         ["jpg", "jpeg", "jfif", "png", "bmp", "gif", "webp", "tif", "tiff"].iter().any(|x| e.eq_ignore_ascii_case(x))
     })
+}
+
+/// Reads the conventional folder.jpg cover from a directory, as File Explorer does for folder thumbnails.
+/// The caller uses this only for thumbnail requests: plain folder icons and customised desktop.ini icons keep their precedence.
+fn folder_jpg_thumbnail(path: &Path, size: u32) -> Option<Bgra> {
+    let cover = path.join("folder.jpg");
+    let metadata = std::fs::metadata(&cover).ok()?;
+    if !metadata.is_file() || metadata.len() == 0 || metadata.len() > 32 * 1024 * 1024 {
+        return None;
+    }
+    let bytes = std::fs::read(cover).ok()?;
+    // Bound dimensions before decoding pixel data; malformed and oversized covers simply fall back to the normal folder preview.
+    let (width, height) = image::ImageReader::new(std::io::Cursor::new(&bytes))
+        .with_guessed_format().ok()?.into_dimensions().ok()?;
+    if width == 0 || height == 0 || width > 16_384 || height > 16_384
+        || u64::from(width) * u64::from(height) > 64 * 1024 * 1024
+    {
+        return None;
+    }
+    let image = image::load_from_memory(&bytes).ok()?;
+    let image = image.thumbnail(size.clamp(16, 1024), size.clamp(16, 1024)).to_rgba8();
+    let (width, height) = image.dimensions();
+    if width == 0 || height == 0 || width > 4096 || height > 4096 {
+        return None;
+    }
+    let mut data = image.into_raw();
+    for pixel in data.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    Some(Bgra { width, height, data })
 }
 
 /// The sizes icons come in (Windows' image lists and the usual .ico sizes): an icon asked at another size is asked at the next one up.
@@ -1105,6 +1142,26 @@ const KEPT_FOLDER: u8 = 7;
 // Videos kept under 1 that start black had Windows' choice: the player's icon, or the same intro on every episode (issue 5878).
 const KEPT_VIDEO: u8 = 8;
 
+/// A folder or video's folder.jpg identity is part of its disk thumbnail cache key.
+/// Missing covers are distinct from present ones; replacement is detected by size and last-write time.
+fn sidecar_cover_cache_identity(path: &Path) -> String {
+    let cover = if path.is_dir() {
+        path.join("folder.jpg")
+    } else {
+        let is_video = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("mp4") || e.eq_ignore_ascii_case("mkv"));
+        if !is_video { return String::new(); }
+        let Some(parent) = path.parent() else { return "no-parent".into() };
+        parent.join("folder.jpg")
+    };
+    match std::fs::metadata(&cover) {
+        Ok(m) if m.is_file() => {
+            let modified = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_nanos());
+            format!("{}|{}|{}", cover.to_string_lossy().to_lowercase(), m.len(), modified)
+        }
+        _ => format!("missing:{}", cover.to_string_lossy().to_lowercase()),
+    }
+}
+
 /// Whether `path` has the name of a video our own engine makes the picture of (`rustdecoder::container::EXTENSIONS`).
 fn is_video_name(path: &Path) -> bool {
     const EXTS: [&str; 16] = ["mp4", "m4v", "mov", "3gp", "3g2", "mkv", "webm", "ts", "m2ts", "mts", "avi", "mpg", "mpeg", "m2v", "vob", "mxf"];
@@ -1174,7 +1231,11 @@ fn make_or_read_with_cache(
     let kind = if req.path.is_dir() { KEPT_FOLDER } else { kind };
     let fit = req.fit.unwrap_or(0);
     let force_rebuild = needs_rebuild_for_gen(&req.path, req.size, fit, kind, dir_gen);
-    let cache_entry = disk_key(&req.path, req.size, fit, kind);
+    let cover_identity = sidecar_cover_cache_identity(&req.path);
+    let cache_entry = disk_key(&req.path, req.size, fit, kind).map(|(store, key)| {
+        let key = if cover_identity.is_empty() { key } else { key.with_extra(&cover_identity) };
+        (store, key)
+    });
     if force_rebuild {
         let made = remade_thumbnail(req);
         if let Some(b) = &made {
@@ -1511,6 +1572,41 @@ impl ThumbPool {
 
 #[cfg(test)]
 mod tests {
+    /// A directory's folder.jpg is decoded as its thumbnail, at the requested size and in BGRA channel order.
+    #[test]
+    fn folder_jpg_is_used_as_a_folder_thumbnail() {
+        let base = std::env::temp_dir().join(format!("rf-folder-jpg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let cover = image::RgbImage::from_pixel(96, 48, image::Rgb([230, 20, 10]));
+        cover.save(base.join("folder.jpg")).unwrap();
+
+        let thumb = super::folder_jpg_thumbnail(&base, 64).expect("folder.jpg should be decoded");
+        assert_eq!((thumb.width, thumb.height), (64, 32));
+        let pixel = &thumb.data[..4];
+        assert!(
+            pixel[0].abs_diff(10) <= 2
+                && pixel[1].abs_diff(20) <= 2
+                && pixel[2].abs_diff(230) <= 2
+                && pixel[3] == 255,
+            "expected approximately BGRA [10, 20, 230, 255], got {pixel:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A missing or invalid folder.jpg must leave the ordinary shell folder preview available.
+    #[test]
+    fn invalid_folder_jpg_is_ignored() {
+        let base = std::env::temp_dir().join(format!("rf-folder-jpg-invalid-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        assert!(super::folder_jpg_thumbnail(&base, 64).is_none());
+        std::fs::write(base.join("folder.jpg"), b"not an image").unwrap();
+        assert!(super::folder_jpg_thumbnail(&base, 64).is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     /// A size that wraps in 32 bits is refused, not read into a buffer of what is left of it.
     #[test]
     fn a_picture_too_big_for_its_size_to_be_counted_is_refused() {
