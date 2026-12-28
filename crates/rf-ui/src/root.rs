@@ -60,10 +60,21 @@ fn surface(theme: &Theme) -> Div {
     keys.add(CONTEXT);
     // The view paints its own material and sets its rem size. GPUI mirrors
     // inherited text alignment together with the layout in an RTL window.
-    div().key_context(keys)
+    let mut surface = div().key_context(keys)
         .on_action(|_: &NextStop, window, cx| window.focus_next(cx))
         .on_action(|_: &PreviousStop, window, cx| window.focus_prev(cx))
-        .font_family(theme.font_family.clone()).text_color(theme.text)
+        .font_family(theme.font_family.clone()).text_color(theme.text);
+
+    // Keep the selected interface font as the primary face. On Windows,
+    // route missing emoji glyphs through the installed color emoji font.
+    #[cfg(target_os = "windows")]
+    {
+        surface.text_style().font_fallbacks = Some(gpui::FontFallbacks::from_fonts(vec![
+            "Segoe UI Emoji".to_string(),
+        ]));
+    }
+
+    surface
 }
 
 impl Render for Root {
@@ -95,6 +106,13 @@ mod tests {
         let text = root.text_style();
         assert_eq!(text.font_family.as_ref(), Some(&theme.font_family));
         assert_eq!(text.color, Some(theme.text));
+        #[cfg(target_os = "windows")]
+        assert_eq!(
+            text.font_fallbacks.as_ref().unwrap().fallback_list().iter().map(String::as_str).collect::<Vec<_>>(),
+            ["Segoe UI Emoji"],
+        );
+        #[cfg(not(target_os = "windows"))]
+        assert!(text.font_fallbacks.is_none());
         assert!(text.font_size.is_none() && text.text_align.is_none());
     }
 
